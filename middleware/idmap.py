@@ -4,7 +4,7 @@ IPTV Boss builds a stream or series id as item * 10000 + layout (stream 40870002
 is item 4087 in layout 2). A large layout pushes ids past 2,147,483,647 and
 TiviMate stops reading the whole list at the first one, so movies and series
 vanish. Ids over that limit are sent to players compacted as
-item * 100 + layout * 10 + 7, and turned back into the real id whenever a player
+item * 100 + layout * 10 + 7 (layout 0: item * 1000 + 107), and turned back into the real id whenever a player
 sends one back. Ids under the limit are never touched, and a compacted id always
 expands to an id over the limit, so the two forms cannot be confused.
 """
@@ -24,9 +24,14 @@ def compact(value):
     except (TypeError, ValueError):
         return value
     item, layout = divmod(number, 10000)
-    if number <= LIMIT or not 1 <= layout <= 9:
+    if number <= LIMIT or not 0 <= layout <= 9:
         return value
-    small = item * 100 + layout * 10 + MARK
+    if layout == 0:
+        # Layout 0 gets its own shape, item * 1000 + 107: the tens digit 0 sets it apart from the
+        # layout 1-9 shape, and the hundreds digit 1 from real ids, whose hundreds digit is always 0.
+        small = item * 1000 + 100 + MARK
+    else:
+        small = item * 100 + layout * 10 + MARK
     if small > LIMIT:
         return value
     return small if isinstance(value, int) else str(small)
@@ -41,8 +46,10 @@ def expand(value):
     if number % 10 != MARK:
         return value
     item, layout = divmod(number // 10, 10)
-    if not 1 <= layout <= 9:
-        return value
+    if layout == 0:
+        item, hundreds = divmod(number // 100, 10)
+        if hundreds != 1:
+            return value
     real = item * 10000 + layout
     if real <= LIMIT:
         return value

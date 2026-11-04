@@ -34,9 +34,12 @@ CATEGORY_ACTIONS = {"get_live_categories": "live", "get_vod_categories": "vod", 
 LIST_ACTIONS = {"get_live_streams": "live", "get_vod_streams": "vod", "get_series": "series"}
 # Answers that carry stream or series ids: they are kept inside 32 bits for players (idmap.py).
 ID_ACTIONS = set(LIST_ACTIONS) | {"get_vod_info", "get_series_info", "get_short_epg", "get_simple_data_table"}
+
 ID_PARAMS = ("stream_id", "series_id", "vod_id")
 EPG_ACTIONS = ("get_short_epg", "get_simple_data_table")
 SHORT_EPG_DEFAULT = 4           # listings get_short_epg sends when the player gives no limit, as IPTV Boss does
+REFRESH_RETRY_SECONDS = 30      # after a sync IPTV Boss is busy installing it; a refresh keeps asking this often
+REFRESH_RETRY_LIMIT = 20        # ... for at most this many tries (10 minutes)
 STREAM_PATHS = {"live": "live", "movie": "vod", "series": "series"}
 MAP_MAX_AGE = 300
 # Requests from players. These may wait while IPTV Boss is busy; a panel's API calls never do.
@@ -173,7 +176,9 @@ class Middleware:
     def allows_fn(self, username):
         picks = self.store.picks(username)
         rule = self.store.new_categories_rule()
-        return lambda ctype, cid: picks[ctype].allows(cid, rule)
+        layout = self.streams.layout_for_user(username)
+        current = {t: self.store.current_ids(t, layout) for t in TYPES}
+        return lambda ctype, cid: picks[ctype].allows(cid, rule, current.get(ctype))
 
     def filters(self, username, ctype=None):
         if not username:
@@ -311,7 +316,7 @@ class Middleware:
             if status != 200:
                 return layout
             found = self.streams.update(ctype, json.loads(body), username)
-            if found:
+            if found is not None:   # layout 0 is a real layout
                 self.store.record_layout_categories(ctype, found, self.streams.layout_categories(ctype, found))
             return found if found is not None else layout
 
@@ -522,7 +527,8 @@ class Middleware:
             self.guides.forget_checked(layout)
             task = self._guide_refresh.get(layout)
             if task is None or task.done():
-                self._guide_refresh[layout] = asyncio.create_task(self._refresh_guide(layout, username, password))
+                self._guide_refresh[layout] = asyncio.create_task(
+                    self._refresh_guide(layout, username, password, persist=True))
             started.append(layout)
         return started
 
@@ -530,11 +536,22 @@ class Middleware:
         """POST /middleware/v1/guides/refresh: a sync has finished, load the new guides now."""
         return json_response({"refreshing": sorted(self.refresh_guides())})
 
-    async def _refresh_guide(self, layout, username, password):
-        try:
-            await self.ensure_guide(layout, username, password, recheck=self.config.epg_recheck_seconds)
-        except Exception:
-            log.exception("refreshing the guide for layout %s failed", layout)
+    async def _refresh_guide(self, layout, username, password, persist=False):
+        """Bring a layout's guide up to date. With `persist` (a sync has just finished) keep asking
+        until IPTV Boss hands over a whole guide: right after a sync it refuses requests for a
+        minute or so while it installs the new revision, and one refused try would otherwise leave
+        the old guide in place until the next background check."""
+        tries = REFRESH_RETRY_LIMIT if persist else 1
+        for attempt in range(1, tries + 1):
+            try:
+                await self.ensure_guide(layout, username, password, recheck=self.config.epg_recheck_seconds)
+            except Exception:
+                log.exception("refreshing the guide for layout %s failed", layout)
+            if self.guides.checked_recently(layout, REFRESH_RETRY_SECONDS * 2) or attempt == tries:
+                if persist and attempt > 1:
+                    log.info("guide for layout %s brought up to date after %d tries", layout, attempt)
+                return
+            await asyncio.sleep(REFRESH_RETRY_SECONDS)
 
     @staticmethod
     def json_ids(data):
@@ -885,6 +902,13 @@ class Middleware:
                 chosen = {str(v) for v in value}
                 if layout is not None:
                     known = {r["id"] for r in self.store.categories(ctype, layout=layout)}
+                    if known and chosen:
+                        # picks of categories Boss no longer has are dropped; none left means everything
+                        # (an empty list sent on purpose still means "none of this type")
+                        chosen &= known
+                        if not chosen:
+                            self.store.save_picks(username, ctype, "all", [], [], rule)
+                            continue
                     self.store.save_picks(username, ctype, "selected", chosen, known - chosen, rule)
                 else:
                     # Which layout this customer is on is not known yet (a brand new line): hide the rest,

@@ -245,3 +245,20 @@ async def test_layout_zero_is_answered_too(mw):
     await settle(mw)
     r = await mw.get(f"/player_api.php?{Q}&action=get_short_epg&stream_id={stream}")
     assert b64((await r.json())["epg_listings"][0]["title"]) == "Show 0 & more"
+
+
+
+async def test_refresh_keeps_trying_while_boss_is_busy_after_a_sync(mw, monkeypatch):
+    """Right after a sync IPTV Boss refuses requests while it installs the revision; one refused
+    try must not leave the old guide in place."""
+    from middleware import app as app_module
+    monkeypatch.setattr(app_module, "REFRESH_RETRY_SECONDS", 0.1)
+    mw.boss.guide_body = current_guide([EPG_ID], title="Old")
+    await warm(mw)
+    mw.boss.guide_body = current_guide([EPG_ID], title="New")
+    mw.boss.busy_until = time.monotonic() + 0.35          # a few tries are refused with 503
+    r = await mw.post("/middleware/v1/guides/refresh", headers=auth())
+    assert r.status == 200
+    await settle(mw)
+    assert mw.boss.busy_hits >= 1
+    assert b64((await short(mw))["epg_listings"][0]["title"]).startswith("New")

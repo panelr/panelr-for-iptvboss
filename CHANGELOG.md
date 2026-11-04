@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.4.3
+
+Includes the 1.4.2 fix below.
+
+### Changed
+- **Categories IPTV Boss no longer has are removed after a day.** `MW_CATEGORY_GRACE_DAYS` now
+  defaults to `1` (it was `0`, which kept every category forever). Set it to `0` to keep the old
+  behaviour.
+
+### Fixed
+- **Movies and series vanished from TiviMate and IPTVEditor for a layout numbered 0.** IPTV Boss
+  ids are item × 10000 + layout, and once a layout 0 catalog passed about 214,000 items its ids went
+  over 2,147,483,647; apps then dropped the whole movie or series list. Oversized ids were already
+  compacted for layouts 1–9; layout 0 now gets its own compacted form (item × 1000 + 107), which can
+  never be mistaken for a real id or a layout 1–9 one, and is turned back into the real id whenever
+  an app sends it.
+- **Category picks went empty when IPTV Boss renumbered or removed categories.** The middleware kept
+  every category it had ever seen, so pickers showed dead categories next to the live ones and a
+  customer's picks could point only at categories that no longer exist, leaving them nothing.
+  Categories missing from IPTV Boss for a day (`MW_CATEGORY_GRACE_DAYS`, now 1 by default) are
+  removed; picks that match no current category show everything; picks sent for categories that are
+  gone are dropped, and if none are left the customer gets every category. New categories still
+  show for everyone (`MW_NEW_CATEGORIES=show`).
+- **A layout numbered 0 never claimed its categories**, so ones whose ids it shares with another layout
+  were missing from its picker. Layout 0 is now treated as a real layout everywhere.
+
+## 1.4.2 (not released on its own; included in 1.4.3)
+
+### Fixed
+- **A new guide could take up to half an hour to reach apps after a sync.** Right after a sync
+  IPTV Boss refuses requests for a minute or so while it installs the new revision, so the
+  refresh asked for by `POST /middleware/v1/guides/refresh` was turned away and the new guide only
+  arrived with the next background check that an app request set off. The refresh now keeps
+  asking every 30 seconds (for up to 10 minutes) until IPTV Boss hands over the new guide.
+
 ## 1.4.1
 
 ### Fixed

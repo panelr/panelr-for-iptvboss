@@ -40,3 +40,26 @@ def test_params_and_stream_tails_expand():
     assert idmap.expand_stream_tail(f"sub/{small}.ts") == f"sub/{big}.ts"
     assert idmap.expand_stream_tail("40870002.ts") is None
     assert idmap.expand_stream_tail("playlist.m3u8") is None
+
+
+def test_layout_zero_ids_over_the_limit_are_compacted_and_expand_back():
+    from middleware import idmap
+    for real in (3_467_310_000, 2_147_490_000, 9_999_990_000):
+        small = idmap.compact(real)
+        assert small <= idmap.LIMIT and small != real
+        assert idmap.expand(small) == real
+        assert idmap.expand(str(small)) == str(real)
+
+
+def test_layout_zero_shape_never_touches_real_ids_or_other_layouts():
+    from middleware import idmap
+    for item in range(0, 214_748, 997):
+        for layout in range(10):
+            real = item * 10_000 + layout
+            assert idmap.expand(real) == real
+    seen = {}
+    for item in range(214_749, 216_000):
+        for layout in range(10):
+            small = idmap.compact(item * 10_000 + layout)
+            assert small not in seen
+            seen[small] = item * 10_000 + layout

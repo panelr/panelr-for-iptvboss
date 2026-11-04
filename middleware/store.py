@@ -54,6 +54,7 @@ class Store:
         self._default_rule = default_rule
         self._grace = int(grace_days) * 86400      # 0 = a missing category is never marked removed
         self._cache = {}        # username -> {type: Picks}; cleared on every picks write
+        self._current = {}      # (version, type, layout) -> ids the layout has now
         self.version = 0        # bumps whenever picks, settings or the catalogue change
         self.writes = 0         # catalogue writes, for tests and the health page
 
@@ -176,6 +177,19 @@ class Store:
             out.append(row)
         return out
 
+    def current_ids(self, ctype, layout):
+        """Ids of the categories a layout has now (removed ones left out). Cached until anything changes."""
+        if layout is None:
+            return None
+        key = (self.version, ctype, int(layout))
+        hit = self._current.get(key)
+        if hit is None:
+            if len(self._current) > 256:
+                self._current.clear()
+            hit = frozenset(r["id"] for r in self.categories(ctype, layout=layout))
+            self._current[key] = hit
+        return hit
+
     def _signature(self, ctype, layout):
         """What depends on a layout's catalogue: its live ids, names and order."""
         return self._db.execute(
@@ -253,9 +267,16 @@ class Picks:
     def rule(self, default_rule):
         return default_rule if self.new_rule == "default" else self.new_rule
 
-    def allows(self, category_id, default_rule):
-        """Whether a category is visible. Categories the customer never decided on follow the rule."""
+    def allows(self, category_id, default_rule, current=None):
+        """Whether a category is visible. Categories the customer never decided on follow the rule.
+
+        `current` is the set of ids the layout has now. When none of the customer's picked categories
+        is among them (Boss removed or renumbered them all), the customer sees everything rather than
+        nothing.
+        """
         if not self.filters:
+            return True
+        if current and self.included and not (self.included & current):
             return True
         cid = str(category_id)
         if cid in self.included:

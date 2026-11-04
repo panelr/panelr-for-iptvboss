@@ -102,3 +102,26 @@ def test_rename_and_clear(tmp_path):
     assert s.picks("new")["live"].filters and not s.picks("old")["live"].filters
     s.clear_picks("new")
     assert not s.has_filtering("new")
+
+
+def test_picks_that_match_no_current_category_show_everything(tmp_path):
+    from middleware.store import Store
+    s = Store(str(tmp_path / "m.db"))
+    s.record_categories("vod", [{"category_id": "1", "category_name": "Old A"}], layout=0)
+    s.save_picks("u", "vod", "selected", ["1"], ["2"], "default")
+    pk = s.picks("u")["vod"]
+    assert pk.allows("1", "show", {"1", "2"})          # still exists: picks apply
+    assert not pk.allows("2", "show", {"1", "2"})
+    assert pk.allows("105", "show", {"105", "106"})    # all picks gone (renumbered): everything shows
+    assert pk.allows("106", "show", {"105", "106"})
+
+
+def test_current_ids_leave_out_removed_categories(tmp_path):
+    import time
+    from middleware.store import Store
+    s = Store(str(tmp_path / "m.db"), grace_days=1)
+    s.record_categories("vod", [{"category_id": "1"}, {"category_id": "2"}], layout=0)
+    s._db.execute("UPDATE categories SET last_seen = ? WHERE id = '1'", (int(time.time()) - 2 * 86400,))
+    s.record_layout_categories("vod", 0, ["2"], mark_removed=True)
+    s.version += 1
+    assert s.current_ids("vod", 0) == frozenset({"2"})

@@ -43,7 +43,7 @@ class Config:
         proto = env.get("MW_FORWARDED_PROTO", "").strip().lower()
         if proto not in ("", "http", "https"):
             raise SystemExit("MW_FORWARDED_PROTO must be http, https or empty")
-        grace = _int(env, "MW_CATEGORY_GRACE_DAYS", 0)
+        grace = _int(env, "MW_CATEGORY_GRACE_DAYS", 1)
         if grace < 0:
             raise SystemExit("MW_CATEGORY_GRACE_DAYS must be 0 (never) or a number of days")
         cache_mb = _int(env, "MW_LIST_CACHE_MB", 64)

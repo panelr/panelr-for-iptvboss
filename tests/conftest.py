@@ -153,6 +153,9 @@ class FakeBoss:
                                      "Content-Disposition": 'attachment; filename="playlist.m3u"'})
 
     async def xmltv(self, request):
+        busy = self.busy()
+        if busy is not None:
+            return busy
         if not self.authed(request):
             return web.Response(status=401)
         if self.guide_body is not None:

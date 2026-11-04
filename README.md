@@ -101,8 +101,10 @@ categories, so a panel can tell them something new is available.
 
 Category ids are IPTV Boss group ids. Renaming or reordering a group, or rebuilding
 the lineup, keeps them. They repeat across layouts, so the catalogue is kept per layout.
-A group that disappears is kept (sports groups empty out between seasons) unless
-`MW_CATEGORY_GRACE_DAYS` is set, in which case it is marked removed after that many days.
+A group that disappears is marked removed once it has been missing for `MW_CATEGORY_GRACE_DAYS`
+days (1 by default; `0` keeps every group forever), so pickers only offer what IPTV Boss has. A
+group that comes back (sports groups empty out between seasons) is listed again straight away, and
+customers who had picked it still have it. Picks that match no current group show everything.
 
 ### The guide
 
@@ -144,7 +146,7 @@ IPTV Boss's data.
 | `MW_GUIDE_RECHECK_SECONDS` | `60` | How often a guide request checks IPTV Boss for a newer guide |
 | `MW_REQUEST_TIMEOUT` | `300` | Seconds to wait on IPTV Boss |
 | `MW_FORWARDED_PROTO` | empty | `https` when IPTV Boss runs with `BEHIND_HTTPS_PROXY=true` and no proxy sets `X-Forwarded-Proto` |
-| `MW_CATEGORY_GRACE_DAYS` | `0` | Days a category may be missing before it is marked removed; `0` never marks one removed |
+| `MW_CATEGORY_GRACE_DAYS` | `1` | Days a category may be missing before it is marked removed; `0` never marks one removed |
 | `MW_LIST_CACHE_MB` | `64` | Memory for prepared full lists (customers without picks); `0` turns the cache off |
 | `MW_BUSY_WAIT_SECONDS` | `100` | How long a player's request may wait while IPTV Boss installs a revision (each desktop close); `0` passes the refusal on at once |
 | `MW_REDIRECT_CACHE` | `20000` | Stream redirects remembered and served while IPTV Boss is busy; `0` turns it off |
