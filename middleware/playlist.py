@@ -5,6 +5,7 @@ syncs has no file and is refused. The same channels are available from player_ap
 IPTV Boss answers from its database, so the playlist is built from there instead and the
 customer can watch straight away.
 """
+import re
 
 FIELDS = (("tvg-chno", "num"), ("tvg-id", "epg_channel_id"), ("tvg-name", "name"), ("tvg-logo", "stream_icon"))
 
@@ -37,3 +38,13 @@ def build(categories, streams, base_url, username, password, extension="ts"):
         lines.append('#EXTINF:-1 %s group-title="%s",%s' % (attrs, group, name))
         lines.append("%s/live/%s/%s/%s.%s" % (base_url.rstrip("/"), username, password, stream_id, extension))
     return "\n".join(lines) + "\n"
+
+
+_URL_ID = re.compile(r"(/(?:live|movie)/[^/\s]+/[^/\s]+/)(\d+)(?=\.|\s|$)")
+
+
+def old_ids(text, alias):
+    """Put back the ids players know in a playlist's stream addresses (see renumber.py)."""
+    if not alias:
+        return text
+    return _URL_ID.sub(lambda m: m.group(1) + str(alias.get(int(m.group(2)), m.group(2))), text)

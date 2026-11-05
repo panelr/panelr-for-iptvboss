@@ -79,6 +79,14 @@ class FakeBoss:
         self.busy_until = 0.0               # monotonic time until which every answer is 503, as during a promotion
         self.busy_hits = 0
         self.requests = []
+        self.renumbered = False             # IPTV Boss 3.12.22: ids past 2^31-1 replaced by small new numbers
+        self.renumber_map = {}              # old id -> new number, kept between answers like IPTV Boss keeps it
+        self.extra_vod = None               # a movie added after the renumbering (gets a new small number)
+
+    def new_number(self, old):
+        if old not in self.renumber_map:
+            self.renumber_map[old] = len(self.renumber_map) + 1
+        return self.renumber_map[old]
 
     def app(self):
         app = web.Application()
@@ -129,7 +137,11 @@ class FakeBoss:
                 for key in ("stream_id", "series_id"):
                     if key in row and str(row[key]).isdigit():
                         value = int(row[key]) + (BIG_SHIFT if self.big_ids else 0) + self.layout_shift
+                        if self.renumbered and value > 2_147_483_647:
+                            value = self.new_number(value)
                         row[key] = value if isinstance(row[key], int) else str(value)
+        if self.extra_vod and action == "get_vod_streams":
+            data = data + [self.extra_vod]
         if self.extra_live_category and action == "get_live_categories":
             data = data + [self.extra_live_category[0]]
         if self.extra_live_category and action == "get_live_streams":
@@ -174,6 +186,7 @@ class FakeBoss:
         busy = self.busy()
         if busy is not None:
             return busy
+        self.requests.append(("stream", request.match_info["file"]))
         return web.Response(status=302, headers={"Location": f"http://provider.example/{request.match_info['file']}"})
 
     async def api_users(self, request):

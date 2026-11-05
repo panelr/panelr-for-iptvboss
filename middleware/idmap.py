@@ -15,6 +15,7 @@ MARK = 7
 ID_KEYS = (b"stream_id", b"series_id", b"vod_id")
 
 _JSON_ID = re.compile(rb'("(?:' + b"|".join(ID_KEYS) + rb')"\s*:\s*)("?)(\d{10,})\2')
+_JSON_ANY_ID = re.compile(rb'("(?:' + b"|".join(ID_KEYS) + rb')"\s*:\s*)("?)(\d+)\2')
 
 
 def compact(value):
@@ -56,18 +57,28 @@ def expand(value):
     return real if isinstance(value, int) else str(real)
 
 
-def compact_json(body):
-    """Compact every oversized stream_id / series_id / vod_id in a JSON answer, byte for byte otherwise."""
+def has_big_ids(body):
+    """Whether a JSON answer carries any stream_id / series_id / vod_id over the limit."""
+    return any(int(m.group(3)) > LIMIT for m in _JSON_ID.finditer(body or b""))
+
+
+def compact_json(body, alias=None):
+    """Compact every oversized stream_id / series_id / vod_id in a JSON answer, byte for byte otherwise.
+
+    `alias` maps numbers IPTV Boss gave renumbered items to the ids players know (renumber.py);
+    those are put back first.
+    """
     if not body:
         return body
 
     def swap(m):
-        new = compact(int(m.group(3)))
-        if isinstance(new, int) and new != int(m.group(3)):
+        number = int(m.group(3))
+        new = compact(alias.get(number, number) if alias else number)
+        if isinstance(new, int) and new != number:
             return m.group(1) + m.group(2) + str(new).encode() + m.group(2)
         return m.group(0)
 
-    return _JSON_ID.sub(swap, body)
+    return (_JSON_ANY_ID if alias else _JSON_ID).sub(swap, body)
 
 
 def expand_params(params, keys=("stream_id", "series_id", "vod_id")):

@@ -21,10 +21,11 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 from aiohttp import ClientConnectorError, ClientSession, ClientTimeout, TCPConnector, web
 
 from . import __version__, idmap, playlist
+from .renumber import Renumber
 from .filters import empty_epg, filter_categories, filter_m3u, filter_panel_api, filter_rows
 from .guide import GuideStore, file_version, gzip_stream
 from .store import TYPES, Store
-from .streams import StreamIndex, guide_layout, layout_of
+from .streams import StreamIndex, layout_of
 
 log = logging.getLogger("middleware")
 
@@ -77,6 +78,7 @@ class Middleware:
         self.store = Store(os.path.join(config.data_dir, "middleware.db"), config.new_categories,
                            config.category_grace_days)
         self.streams = StreamIndex()
+        self.renumber = Renumber(os.path.join(config.data_dir, "middleware.db"))
         self.guides = GuideStore(config.data_dir)
         self.session = None
         self._guide_locks = {}
@@ -84,6 +86,8 @@ class Middleware:
         self._guide_logins = {}                   # layout -> a login that can download its guide (for refreshes)
         self._map_locks = {}
         self._recorded = set()                    # (type, layout, size, crc32) already written to the store
+        self._observed = set()                    # (type, size, crc32) of lists renumber.py has learned from
+        self._learning = {}                       # (type, size) -> learning running in the background
         self._lists = OrderedDict()               # (size, crc32) -> (compacted, gzipped): full lists, no picks
         self._lists_bytes = 0
         self._list_locks = {}
@@ -102,6 +106,7 @@ class Middleware:
         if self.session:
             await self.session.close()
         self.store.close()
+        self.renumber.close()
 
     # ---- helpers --------------------------------------------------------
 
@@ -152,6 +157,62 @@ class Middleware:
             await asyncio.sleep(min(BUSY_BACKOFF[min(attempt, len(BUSY_BACKOFF) - 1)],
                                     max(0.0, limit - (time.monotonic() - started))))
             attempt += 1
+
+    def alias(self):
+        return self.renumber.alias or None
+
+    def needs_observing(self, body):
+        """Whether a list must be read for renumber.py: it carries oversized ids, or renumbered ones may be in it."""
+        return self.renumber.active or idmap.has_big_ids(body)
+
+    def _rows_sync(self, ctype, body, want_rows):
+        """Read a list for renumber.py (see rows_of / learn). Runs in a worker thread for big lists."""
+        seen = (ctype, len(body), zlib.crc32(body))
+        known = seen in self._observed
+        if known and not want_rows:
+            return None                               # learned from this exact answer already: nothing to read
+        if not known and not self.needs_observing(body):
+            return json.loads(body) if want_rows else None
+        rows = json.loads(body)
+        if not isinstance(rows, list):
+            return rows
+        if known:
+            self.renumber.translate(ctype, rows)
+        else:
+            self.renumber.observe(ctype, rows)
+            if len(self._observed) > 256:
+                self._observed.clear()
+            self._observed.add(seen)
+        return rows
+
+    async def rows_of(self, ctype, body):
+        """A list's rows with the ids players know (renumber.py), read off the event loop when it is big."""
+        if len(body) >= LIST_CACHE_MIN:
+            return await asyncio.get_running_loop().run_in_executor(None, self._rows_sync, ctype, body, True)
+        return self._rows_sync(ctype, body, True)
+
+    async def learn(self, ctype, body):
+        """Let renumber.py see a list that is passed on as it is (customers without picks).
+
+        A list that still carries oversized ids comes from an IPTV Boss that has not renumbered: learning
+        from it cannot change the answer, so it happens after the answer has gone out, once per list.
+        """
+        if len(body) < LIST_CACHE_MIN:
+            self._rows_sync(ctype, body, False)
+            return
+        loop = asyncio.get_running_loop()
+        if self.learn_later(body):
+            key = (ctype, len(body))
+            if key not in self._learning:
+                task = loop.run_in_executor(None, self._rows_sync, ctype, body, False)
+                self._learning[key] = task
+                task.add_done_callback(lambda _t, k=key: self._learning.pop(k, None))
+            return
+        await loop.run_in_executor(None, self._rows_sync, ctype, body, False)
+
+    def learn_later(self, body):
+        """Whether learning from this list can wait until its answer is out (it cannot change the answer)."""
+        return not self.renumber.alias and idmap.has_big_ids(body)
 
     @staticmethod
     def path_qs(request):
@@ -271,7 +332,7 @@ class Middleware:
             log.warning("IPTV Boss did not answer %s: %s", request.rel_url.path, e)
             return web.Response(status=502, text="Upstream unavailable")
         if status == 200 and "json" in headers.get("Content-Type", "").lower():
-            return raw_response(status, headers, idmap.compact_json(body))
+            return raw_response(status, headers, idmap.compact_json(body, self.alias()))
         return passthrough_response(status, headers, body)
 
     async def fetch(self, method, path_qs, headers=None, data=None, wait=False):
@@ -315,7 +376,7 @@ class Middleware:
             status, _, body = await self.fetch("GET", qs)
             if status != 200:
                 return layout
-            found = self.streams.update(ctype, json.loads(body), username)
+            found = self.streams.update(ctype, await self.rows_of(ctype, body), username, layout)
             if found is not None:   # layout 0 is a real layout
                 self.store.record_layout_categories(ctype, found, self.streams.layout_categories(ctype, found))
             return found if found is not None else layout
@@ -335,25 +396,34 @@ class Middleware:
 
     # ---- full lists for customers without picks ---------------------------
 
-    async def full_list(self, request, headers, body):
-        """A full list for a customer without picks: ids compacted, no parsing, prepared once per distinct answer."""
+    async def full_list(self, request, headers, body, ctype):
+        """A full list for a customer without picks: ids compacted, prepared once per distinct answer.
+
+        The list is only read when renumber.py needs to see it (oversized or renumbered ids)."""
         wants_gzip = "gzip" in request.headers.get("Accept-Encoding", "").lower()
         loop = asyncio.get_running_loop()
         budget = self.config.list_cache_mb * 1024 * 1024
         if len(body) < LIST_CACHE_MIN or budget <= 0:
-            compacted = idmap.compact_json(body)
+            await self.learn(ctype, body)
+            compacted = idmap.compact_json(body, self.alias())
             payload = gzip.compress(compacted, compresslevel=5, mtime=0) if wants_gzip else compacted
         else:
-            key = (len(body), await loop.run_in_executor(None, zlib.crc32, body))
+            key = (len(body), await loop.run_in_executor(None, zlib.crc32, body), len(self.renumber.alias))
             entry = self._lists.get(key)
             if entry is None:
                 lock = self._list_locks.setdefault(key, asyncio.Lock())
                 async with lock:
                     entry = self._lists.get(key)
                     if entry is None:
-                        compacted = await loop.run_in_executor(None, idmap.compact_json, body)
+                        later = self.learn_later(body)
+                        if not later:
+                            await self.learn(ctype, body)
+                            key = (key[0], key[1], len(self.renumber.alias))
+                        compacted = await loop.run_in_executor(None, idmap.compact_json, body, self.alias())
                         zipped = await loop.run_in_executor(None, _gzip, compacted)
                         entry = (compacted, zipped)
+                        if later:
+                            await self.learn(ctype, body)     # starts in the background, after the answer is ready
                         self._lists[key] = entry
                         self._lists_bytes += len(compacted) + len(zipped)
                         while self._lists_bytes > budget and len(self._lists) > 1:
@@ -416,8 +486,8 @@ class Middleware:
                 return passthrough_response(status, headers, body)
             if not self.filters(username, ctype):
                 # Nothing to filter, so nothing is parsed: the map for this layout loads when it is needed.
-                return await self.full_list(request, headers, body)
-            rows = json.loads(body)
+                return await self.full_list(request, headers, body, ctype)
+            rows = await self.rows_of(ctype, body)
             category = p.get("category_id")
             if category in (None, "") and isinstance(rows, list):
                 layout = self.streams.update(ctype, rows, username)
@@ -464,17 +534,21 @@ class Middleware:
         """
         username, password = p.get("username", ""), p.get("password", "")
         stream_id = str(p.get("stream_id", ""))
-        layout = guide_layout(stream_id)
-        if layout is None:
+        if layout_of(stream_id) is None:
             return None
         if self.filters(username, "live") and not await self.item_allowed("live", stream_id, username, password,
                                                                           self.allows_fn(username)):
             return json_response(empty_epg())
-        epg = self.streams.epg_of(stream_id)
+        layout = self.streams.layout_for_user(username)
+        if layout is None:
+            layout = await self.load_epg_ids(username, password)
+            if layout is None:
+                return None
+        epg = self.streams.epg_of(stream_id, layout)
         if not epg and not self.streams.epg_fresh(layout, MAP_MAX_AGE):
             # Not read yet, or a channel added since: the list is read again at most every MAP_MAX_AGE.
-            await self.load_epg_ids(layout, username, password)
-            epg = self.streams.epg_of(stream_id)
+            layout = await self.load_epg_ids(username, password, layout) or layout
+            epg = self.streams.epg_of(stream_id, layout)
         if epg is None:
             return None
         index = self.fresh_guide(layout, username, password)
@@ -495,17 +569,19 @@ class Middleware:
             chosen = programmes
         return json_response({"epg_listings": [epg_listing(epg, x, action, now) for x in chosen]})
 
-    async def load_epg_ids(self, layout, username, password):
-        """Read the customer's live list so every stream's guide id is known (layout 0 included)."""
-        lock = self._map_locks.setdefault(("epg", layout), asyncio.Lock())
+    async def load_epg_ids(self, username, password, layout=None):
+        """Read the customer's live list so every stream's guide id is known (layout 0 included). Returns the layout."""
+        lock = self._map_locks.setdefault(("epg", layout if layout is not None else username), asyncio.Lock())
         async with lock:
-            if self.streams.epg_fresh(layout, MAP_MAX_AGE):
-                return
+            if layout is not None and self.streams.epg_fresh(layout, MAP_MAX_AGE):
+                return layout
             qs = "/player_api.php?" + urlencode({"username": username, "password": password,
                                                  "action": "get_live_streams"})
             status, _, body = await self.fetch("GET", qs)
-            if status == 200:
-                self.streams.update("live", json.loads(body), username)
+            if status != 200:
+                return layout
+            found = self.streams.update("live", await self.rows_of("live", body), username, layout)
+            return found if found is not None else layout
 
     def fresh_guide(self, layout, username, password):
         """The layout's current guide index, without waiting. A check for a newer guide runs in the
@@ -553,20 +629,18 @@ class Middleware:
                 return
             await asyncio.sleep(REFRESH_RETRY_SECONDS)
 
-    @staticmethod
-    def json_ids(data):
+    def json_ids(self, data):
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
-        return web.Response(body=idmap.compact_json(body), content_type="application/json")
+        return web.Response(body=idmap.compact_json(body, self.alias()), content_type="application/json")
 
     async def item_allowed(self, ctype, item_id, username, password, allows):
-        layout = layout_of(item_id)
-        if layout is None:
+        if layout_of(item_id) is None:
             return True
-        self.streams.remember_user_layout(username, layout)
-        cats = self.streams.categories_of(ctype, item_id)
+        layout = self.streams.layout_for_user(username)
+        cats = self.streams.categories_of(ctype, item_id, layout)
         if cats is None:
-            await self.ensure_map(ctype, username, password, layout)
-            cats = self.streams.categories_of(ctype, item_id)
+            layout = await self.ensure_map(ctype, username, password)
+            cats = self.streams.categories_of(ctype, item_id, layout)
         return not cats or any(allows(ctype, c) for c in cats)
 
     # ---- panel_api.php ---------------------------------------------------
@@ -589,7 +663,7 @@ class Middleware:
     async def get_php(self, request):
         p = await self.params(request)
         username, password = p.get("username", ""), p.get("password", "")
-        if not self.filters(username):
+        if not self.filters(username) and not self.renumber.alias:
             return await self.proxy(request, forbidden=lambda: self.built_playlist(request, username, password))
         try:
             status, headers, body = await self.fetch_like(request)
@@ -600,6 +674,9 @@ class Middleware:
             text = body.decode("utf-8", "replace")
             if status != 200 or not text.lstrip().startswith("#EXTM3U"):
                 return raw_response(status, headers, body)
+            text = playlist.old_ids(text, self.renumber.alias)
+            if not self.filters(username):
+                return m3u_response(text, headers)
             layout = await self.ensure_map("live", username, password)
             names = {}
             for row in self.store.categories(layout=layout):
@@ -610,11 +687,7 @@ class Middleware:
                 known = names.get(name)
                 return not known or any(allows(t, cid) for t, cid in known)
 
-            out = web.Response(status=200, body=filter_m3u(text, allows_group).encode("utf-8"))
-            out.headers["Content-Type"] = headers.get("Content-Type", "audio/x-mpegurl; charset=utf-8")
-            if headers.get("Content-Disposition"):
-                out.headers["Content-Disposition"] = headers["Content-Disposition"]
-            return out
+            return m3u_response(filter_m3u(text, allows_group), headers)
         except Exception:
             log.exception("filtering get.php failed; sending it unfiltered")
             return await self.proxy(request)
@@ -637,7 +710,7 @@ class Middleware:
                 status, headers, body = await self.fetch("GET", qs)
                 if status != 200 or "json" not in headers.get("Content-Type", "").lower():
                     return None
-                rows[key] = json.loads(body)
+                rows[key] = await self.rows_of("live", body) if key == "streams" else json.loads(body)
             if not isinstance(rows["streams"], list) or not rows["streams"]:
                 return None
             extension = "m3u8" if request.query.get("output", "ts").lower() == "m3u8" else "ts"
@@ -771,7 +844,7 @@ class Middleware:
                 request["mw_path_qs"] = head + "/" + idmap.expand_stream_tail(last) + query
         if ctype and ctype != "series" and self.config.enforce_streams and self.filters(username, ctype):
             item = re.sub(r"\.[A-Za-z0-9]+$", "", tail.rsplit("/", 1)[-1])
-            cats = self.streams.categories_of(ctype, item)
+            cats = self.streams.categories_of(ctype, item, self.streams.layout_for_user(username))
             if cats:
                 allows = self.allows_fn(username)
                 if not any(allows(ctype, c) for c in cats):
@@ -854,6 +927,8 @@ class Middleware:
             return json_response({"error": "invalid", "message": "username and password are required"}, 422)
         told = body.get("layout")
         told = int(told) if isinstance(told, int) or (isinstance(told, str) and told.isdigit()) else None
+        if told is not None:
+            self.streams.remember_user_layout(username, told)
         counts = {}
         for action, ctype in CATEGORY_ACTIONS.items():
             qs = "/player_api.php?" + urlencode({"username": username, "password": password, "action": action})
@@ -864,7 +939,7 @@ class Middleware:
             if not isinstance(rows, list):
                 return json_response({"error": "boss", "message": "IPTV Boss rejected the login"}, 502)
             # The panel knows which layout its service is on and says so; otherwise the login's own ids tell.
-            found = await self.ensure_map(ctype, username, password)
+            found = await self.ensure_map(ctype, username, password, told)
             layout = told if told is not None else found
             self.record_categories(ctype, layout, raw, rows)
             counts[ctype] = len(rows)
@@ -891,6 +966,8 @@ class Middleware:
         rule = str(body.get("new_categories", "default"))
         told = body.get("layout")
         told = int(told) if isinstance(told, int) or (isinstance(told, str) and str(told).isdigit()) else None
+        if told is not None:
+            self.streams.remember_user_layout(username, told)
         layout = told if told is not None else self.streams.layout_for_user(username)
         for ctype in TYPES:
             if ctype not in body:
@@ -951,6 +1028,14 @@ class Middleware:
 
     async def passthrough(self, request):
         return await self.proxy(request)
+
+
+def m3u_response(text, headers):
+    out = web.Response(status=200, body=text.encode("utf-8"))
+    out.headers["Content-Type"] = headers.get("Content-Type", "audio/x-mpegurl; charset=utf-8")
+    if headers.get("Content-Disposition"):
+        out.headers["Content-Disposition"] = headers["Content-Disposition"]
+    return out
 
 
 def epg_listing(channel_id, x, action, now):

@@ -74,6 +74,10 @@ player  ->  your web server / reverse proxy  ->  middleware :8002  ->  IPTV Boss
 - Customers without picks get IPTV Boss's answers untouched, apart from ids past 32 bits,
   which are compacted for players that store ids as an int (TiviMate) and expanded back
   on the way in.
+- When IPTV Boss 3.12.22 or later renumbers ids past 32 bits, players keep the ids they
+  already had: the middleware remembers every oversized id with its item and matches the
+  new number back to it. Install the middleware before updating IPTV Boss, so it has
+  seen the old ids.
 - For customers with picks, the middleware trims:
   - category lists and channel, movie and series lists (`player_api.php`)
   - the M3U playlist (`get.php`)

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.4
+
+Works with IPTV Boss 3.12.21 (stable) and 3.12.22 (beta) alike. **Install it before moving IPTV Boss
+to 3.12.22**, so it has seen your current ids first.
+
+### Fixed
+- **IPTV Boss 3.12.22 gives movies and series new numbers, so players would lose favorites and
+  watch history.** 3.12.22 replaces every id over 2,147,483,647 with a new, small number and asks
+  customers to refresh their playlists. The middleware now remembers every oversized id it passes on,
+  with the movie, series or channel it belongs to; when IPTV Boss renumbers, it matches the new
+  number back to that item and keeps sending players the id they already have. Ids players send back
+  are the old ones, which 3.12.22 still accepts. Nothing changes for customers, and nobody has to
+  refresh a playlist. New items keep IPTV Boss's own number.
+- **Category picks would stop working on items added under 3.12.22.** IPTV Boss used to end every
+  id in its layout number, and the middleware read the layout from it. 3.12.22 gives new items
+  plain numbers, so a customer's layout is now taken from their whole list (or from the layout the
+  panel names), never from a single id.
+
 ## 1.4.3
 
 Includes the 1.4.2 fix below.
