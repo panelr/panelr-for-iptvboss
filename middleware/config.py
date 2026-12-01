@@ -28,6 +28,7 @@ class Config:
     redirect_cache: int       # stream redirects remembered, served while IPTV Boss is busy; 0 = off
     epg_from_guide: bool      # answer get_short_epg / get_simple_data_table from the current guide
     epg_recheck_seconds: int  # how often the guide behind those answers is checked for a newer one
+    last_good_mb: int = 128   # memory for the last good lists, served while IPTV Boss is busy; 0 = off
 
     @classmethod
     def from_env(cls, env=None):
@@ -53,6 +54,9 @@ class Config:
         redirects = _int(env, "MW_REDIRECT_CACHE", 20000)
         if redirects < 0:
             raise SystemExit("MW_REDIRECT_CACHE must be 0 (off) or a number of entries")
+        last_good = _int(env, "MW_LAST_GOOD_MB", 128)
+        if last_good < 0:
+            raise SystemExit("MW_LAST_GOOD_MB must be 0 (off) or a number of megabytes")
         epg_recheck = _int(env, "MW_EPG_RECHECK_SECONDS", 300)
         if epg_recheck < 0:
             raise SystemExit("MW_EPG_RECHECK_SECONDS must be a number of seconds")
@@ -73,6 +77,7 @@ class Config:
             list_cache_mb=cache_mb,
             busy_wait_seconds=busy_wait,
             redirect_cache=redirects,
+            last_good_mb=last_good,
             epg_from_guide=_bool_env(env, "MW_EPG_FROM_GUIDE", True),
             epg_recheck_seconds=epg_recheck,
         )

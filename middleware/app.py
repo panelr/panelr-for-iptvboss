@@ -48,6 +48,7 @@ PLAYER_PATHS = ("/player_api.php", "/get.php", "/xmltv.php", "/panel_api.php",
                 "/live/", "/movie/", "/series/", "/timeshift/")
 BUSY_STATUSES = {503}           # what IPTV Boss answers while it installs a revision (about 80 s per desktop close)
 BUSY_BACKOFF = (0.5, 1.0, 2.0)  # seconds between tries, the last one repeated
+GOOD_KEYS_MAX = 50000           # list requests whose last good answer is remembered
 LIST_CACHE_MIN = 256 * 1024     # smaller lists are prepared per request; caching them buys nothing
 
 
@@ -92,6 +93,11 @@ class Middleware:
         self._lists_bytes = 0
         self._list_locks = {}
         self._redirects = OrderedDict()           # (kind, username, password, tail) -> Location, served while IPTV Boss is busy
+        self._good = OrderedDict()                # player's list/category request -> (size, crc32) of its last good answer
+        self._good_bodies = OrderedDict()         # (size, crc32) -> (content type, gzipped answer), served while IPTV Boss is busy
+        self._good_bytes = 0
+        self._good_pending = set()                # answers being compressed right now
+        self._stale_served = 0.0                  # when a busy spell was last answered from memory (for the log)
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -335,17 +341,20 @@ class Middleware:
             return raw_response(status, headers, idmap.compact_json(body, self.alias()))
         return passthrough_response(status, headers, body)
 
-    async def fetch(self, method, path_qs, headers=None, data=None, wait=False):
+    async def fetch(self, method, path_qs, headers=None, data=None, wait=False, on_busy=None):
         """Fetch from IPTV Boss uncompressed. Returns (status, headers, body bytes).
 
         With `wait`, a busy IPTV Boss is waited for (open_upstream); calls made on the
-        middleware's own behalf leave it off and fail open as before.
+        middleware's own behalf leave it off and fail open as before. `on_busy` may hand back a
+        remembered answer instead (a _Remembered), which is returned as it is.
         """
         headers = dict(headers or {})
         headers.pop("Accept-Encoding", None)
         headers["Accept-Encoding"] = "identity"
-        up = await self.open_upstream(method, self.config.boss_url + path_qs, wait, headers=headers, data=data,
-                                      allow_redirects=False)
+        up = await self.open_upstream(method, self.config.boss_url + path_qs, wait, on_busy=on_busy, headers=headers,
+                                      data=data, allow_redirects=False)
+        if isinstance(up, _Remembered):
+            return up
         try:
             body = await up.read()
             if up.headers.get("Content-Encoding", "").lower() == "gzip":
@@ -354,10 +363,71 @@ class Middleware:
         finally:
             up.release()
 
-    async def fetch_like(self, request):
-        """Repeat the player's own request against IPTV Boss, uncompressed."""
-        return await self.fetch(request.method, self.path_qs(request), self.forward_headers(request, True),
-                                request.get("mw_body"), wait=self.player_request(request))
+    async def fetch_like(self, request, remember=False):
+        """Repeat the player's own request against IPTV Boss, uncompressed.
+
+        With `remember` (channel, movie and series lists and their categories), the last good
+        answer to this exact request is kept, and while IPTV Boss is busy (it refuses everything
+        for half a minute or more after each sync and each desktop close) the player gets that
+        answer at once instead of waiting. A request never answered before still waits.
+        """
+        wait = self.player_request(request)
+        key = None
+        if remember and wait and self.config.last_good_mb > 0:
+            key = (request.method, self.path_qs(request), request.get("mw_body") or b"")
+        res = await self.fetch(request.method, self.path_qs(request), self.forward_headers(request, True),
+                               request.get("mw_body"), wait=wait,
+                               on_busy=(lambda: self._remembered(key)) if key else None)
+        if isinstance(res, _Remembered):
+            now = time.monotonic()
+            if now - self._stale_served > 60:
+                log.info("IPTV Boss is busy; players are getting their last list until it answers again")
+            self._stale_served = now
+            loop = asyncio.get_running_loop()
+            body = await loop.run_in_executor(None, gzip.decompress, res.zipped)
+            return 200, {"Content-Type": res.content_type}, body
+        status, headers, body = res
+        if key and status == 200 and body:
+            asyncio.create_task(self._remember(key, headers.get("Content-Type", "application/json"), body))
+        return status, headers, body
+
+    def _remembered(self, key):
+        """The last good answer to this request, or None (called by open_upstream when IPTV Boss is busy)."""
+        found = self._good.get(key)
+        entry = self._good_bodies.get(found) if found else None
+        if entry is None:
+            return None
+        self._good.move_to_end(key)
+        self._good_bodies.move_to_end(found)
+        return _Remembered(entry[0], entry[1])
+
+    async def _remember(self, key, content_type, body):
+        """Keep an answer for busy spells: once per distinct answer, compressed, within MW_LAST_GOOD_MB."""
+        try:
+            loop = asyncio.get_running_loop()
+            found = (len(body), await loop.run_in_executor(None, zlib.crc32, body))
+            self._good[key] = found
+            self._good.move_to_end(key)
+            while len(self._good) > GOOD_KEYS_MAX:
+                self._good.popitem(last=False)
+            if found in self._good_bodies:
+                self._good_bodies.move_to_end(found)
+                return
+            if found in self._good_pending:
+                return
+            self._good_pending.add(found)
+            try:
+                zipped = await loop.run_in_executor(None, _gzip_fast, body)
+            finally:
+                self._good_pending.discard(found)
+            self._good_bodies[found] = (content_type, zipped)
+            self._good_bytes += len(zipped)
+            budget = self.config.last_good_mb * 1024 * 1024
+            while self._good_bytes > budget and len(self._good_bodies) > 1:
+                _, (_, old) = self._good_bodies.popitem(last=False)
+                self._good_bytes -= len(old)
+        except Exception:
+            log.exception("could not keep a list for busy spells")
 
     async def ensure_map(self, ctype, username, password, layout=None):
         """Make sure the stream map for a customer's layout is loaded and recent. Returns the layout."""
@@ -469,7 +539,7 @@ class Middleware:
 
         if action in CATEGORY_ACTIONS:
             ctype = CATEGORY_ACTIONS[action]
-            status, headers, body = await self.fetch_like(request)
+            status, headers, body = await self.fetch_like(request, remember=True)
             if status != 200:
                 return raw_response(status, headers, body)
             rows = json.loads(body)
@@ -481,7 +551,7 @@ class Middleware:
 
         if action in LIST_ACTIONS:
             ctype = LIST_ACTIONS[action]
-            status, headers, body = await self.fetch_like(request)
+            status, headers, body = await self.fetch_like(request, remember=True)
             if status != 200:
                 return passthrough_response(status, headers, body)
             if not self.filters(username, ctype):
@@ -1081,6 +1151,19 @@ def _unpack(raw_path, xml_path, compressed):
 
 def _gzip(data):
     return gzip.compress(data, compresslevel=5, mtime=0)
+
+
+def _gzip_fast(data):
+    return gzip.compress(data, compresslevel=1, mtime=0)
+
+
+class _Remembered:
+    """A list answered from memory while IPTV Boss is busy."""
+    __slots__ = ("content_type", "zipped")
+
+    def __init__(self, content_type, zipped):
+        self.content_type = content_type
+        self.zipped = zipped
 
 
 def _whole_guide(xml_path):

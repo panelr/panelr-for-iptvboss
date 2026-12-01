@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.5
+
+### Fixed
+- **Players waited up to 40 seconds for their channel list right after every sync.** When a sync
+  finishes, IPTV Boss stops answering for half a minute or more while it reloads its guide data, and
+  the middleware held each player's request until it answered again. The middleware now keeps the
+  last good answer to every channel, movie and series list (and their categories) and hands it
+  straight back while IPTV Boss is busy, so lists open at once. A list it has never seen still waits
+  as before. Memory for these answers is set with `MW_LAST_GOOD_MB` (default `128`, `0` turns it off).
+
 ## 1.4.4
 
 Works with IPTV Boss 3.12.21 (stable) and 3.12.22 (beta) alike. **Install it before moving IPTV Boss
