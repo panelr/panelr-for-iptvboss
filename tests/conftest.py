@@ -1,4 +1,5 @@
 """A fake IPTV Boss built from real (redacted) responses, and a middleware in front of it."""
+import asyncio
 import copy
 import gzip
 import json
@@ -78,6 +79,12 @@ class FakeBoss:
         self.layout_shift = 0               # add this to every stream id, to fake a second layout
         self.busy_until = 0.0               # monotonic time until which every answer is 503, as during a promotion
         self.busy_hits = 0
+        self.slow = 0.0                     # seconds every player_api answer takes, as when its database is jammed
+        self.users = {}                     # more users: name -> {"password", "layout", "enabled"}
+        self.syncing = False                # a server sync runs: new users are queued (202), not made
+        self.held = []                      # users queued during the sync
+        self.user_api_calls = []
+        self.playlist_with_login = False    # get.php links carry the asker's login, as IPTV Boss writes them
         self.requests = []
         self.renumbered = False             # IPTV Boss 3.12.22: ids past 2^31-1 replaced by small new numbers
         self.renumber_map = {}              # old id -> new number, kept between answers like IPTV Boss keeps it
@@ -95,7 +102,7 @@ class FakeBoss:
         app.router.add_get("/xmltv.php", self.xmltv)
         app.router.add_get("/panel_api.php", self.panel_api)
         app.router.add_get(r"/{kind:live|movie|series}/{u}/{p}/{file}", self.stream)
-        app.router.add_get("/api/v1/users", self.api_users)
+        app.router.add_route("*", "/api/v1/users", self.api_users)
         app.router.add_route("*", "/boss.php/cloud/v1/{tail:.*}", self.cloud)
         return app
 
@@ -108,12 +115,25 @@ class FakeBoss:
 
     def authed(self, request, form=None):
         q = form or request.query
-        return q.get("username") == USER and q.get("password") == PASSWORD
+        if q.get("username") == USER and q.get("password") == PASSWORD:
+            return True
+        u = self.users.get(q.get("username"))
+        return bool(u and u["enabled"] and u["password"] == q.get("password"))
+
+    def end_sync(self):
+        """The sync ends: IPTV Boss makes the users it queued."""
+        self.syncing = False
+        for body in self.held:
+            lp = body["layoutPasswords"][0]
+            self.users[body["userName"]] = {"password": lp["password"], "layout": int(lp["layoutId"]), "enabled": True}
+        self.held = []
 
     async def player_api(self, request):
         busy = self.busy()
         if busy is not None:
             return busy
+        if self.slow:
+            await asyncio.sleep(self.slow)
         form = await request.post() if request.method == "POST" else None
         self.requests.append(("player_api", dict(form or request.query)))
         if not self.authed(request, form):
@@ -131,6 +151,9 @@ class FakeBoss:
         if self.info_redirects and action in ("get_vod_info", "get_series_info"):
             return web.Response(status=302, headers={"Location": "http://provider.example/info"})
         data = json.loads(load(files[action]))
+        if action == "":
+            q = form or request.query
+            data["user_info"]["username"], data["user_info"]["password"] = q.get("username"), q.get("password")
         if (self.big_ids or self.layout_shift) and isinstance(data, list):
             data = copy.deepcopy(data)
             for row in data:
@@ -160,7 +183,11 @@ class FakeBoss:
             return web.Response(status=401)
         if self.no_playlist_file:
             return web.Response(status=403)
-        return web.Response(body=load("get_m3u_plus.m3u").encode(),
+        text = load("get_m3u_plus.m3u")
+        if self.playlist_with_login:
+            text = text.replace("whistvnet.com/live/PROVIDERUSER/PROVIDERPASS/",
+                                "xc.whistv.net/live/%s/%s/" % (request.query["username"], request.query["password"]))
+        return web.Response(body=text.encode(),
                             headers={"Content-Type": "audio/x-mpegurl;charset=utf-8",
                                      "Content-Disposition": 'attachment; filename="playlist.m3u"'})
 
@@ -186,6 +213,8 @@ class FakeBoss:
         busy = self.busy()
         if busy is not None:
             return busy
+        if self.slow:
+            await asyncio.sleep(self.slow)
         self.requests.append(("stream", request.match_info["file"]))
         return web.Response(status=302, headers={"Location": f"http://provider.example/{request.match_info['file']}"})
 
@@ -193,7 +222,21 @@ class FakeBoss:
         busy = self.busy()
         if busy is not None:
             return busy
-        return web.json_response({"items": [], "from": "boss"})
+        self.user_api_calls.append((request.method, request.headers.get("X-IPTVBoss-Api-Key")))
+        if request.method == "POST":
+            body = await request.json()
+            if self.syncing:
+                self.held.append(body)
+                return web.json_response({"operationId": "op-1", "state": "accepted", "liveApplied": False,
+                                          "replayPending": True, "errorCode": "live_apply_deferred",
+                                          "errorMessage": "XC Server is updating; the mutation remains queued.",
+                                          "result": None}, status=202)
+            lp = body["layoutPasswords"][0]
+            self.users[body["userName"]] = {"password": lp["password"], "layout": int(lp["layoutId"]), "enabled": True}
+            return web.json_response({"id": "u-" + body["userName"], "userName": body["userName"]}, status=201)
+        items = [{"id": "u-" + n, "userName": n, "enabled": u["enabled"],
+                  "layoutPasswords": [{"layoutId": u["layout"], "password": u["password"]}]} for n, u in self.users.items()]
+        return web.json_response({"items": items, "totalPages": 1, "from": "boss"})
 
     async def cloud(self, request):
         """IPTV Boss's cloud sync API: records what arrived and gzips JSON when asked, like the real server."""

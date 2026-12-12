@@ -26,6 +26,8 @@ from .filters import empty_epg, filter_categories, filter_m3u, filter_panel_api,
 from .guide import GuideStore, file_version, gzip_stream
 from .store import TYPES, Store
 from .streams import StreamIndex, layout_of
+from . import queued
+from .queued import QueuedLogins
 
 log = logging.getLogger("middleware")
 
@@ -47,6 +49,8 @@ MAP_MAX_AGE = 300
 PLAYER_PATHS = ("/player_api.php", "/get.php", "/xmltv.php", "/panel_api.php",
                 "/live/", "/movie/", "/series/", "/timeshift/")
 BUSY_STATUSES = {503}           # what IPTV Boss answers while it installs a revision (about 80 s per desktop close)
+GOOD_SAVE_SECONDS = 30            # how often the index of last good lists is written to disk
+SLOW_ANSWER_SECONDS = 6           # a player with a remembered answer waits no longer than this
 BUSY_BACKOFF = (0.5, 1.0, 2.0)  # seconds between tries, the last one repeated
 GOOD_KEYS_MAX = 50000           # list requests whose last good answer is remembered
 LIST_CACHE_MIN = 256 * 1024     # smaller lists are prepared per request; caching them buys nothing
@@ -81,6 +85,7 @@ class Middleware:
         self.streams = StreamIndex()
         self.renumber = Renumber(os.path.join(config.data_dir, "middleware.db"))
         self.guides = GuideStore(config.data_dir)
+        self.queued = QueuedLogins(config.data_dir)  # logins IPTV Boss accepted during a sync but has not made yet
         self.session = None
         self._guide_locks = {}
         self._guide_refresh = {}                  # layout -> background task bringing its guide up to date
@@ -98,6 +103,11 @@ class Middleware:
         self._good_bytes = 0
         self._good_pending = set()                # answers being compressed right now
         self._stale_served = 0.0                  # when a busy spell was last answered from memory (for the log)
+        self._good_dir = os.path.join(config.data_dir, "last-good")  # the same lists on disk, so a restart keeps them
+        self._good_dirty = False
+        self._good_saver = None
+        self._good_refreshing = set()             # list requests IPTV Boss is still answering after a slow spell
+        self._slow_logged = 0.0
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -107,8 +117,23 @@ class Middleware:
         headers = {"X-Forwarded-Proto": self.config.forwarded_proto} if self.config.forwarded_proto else None
         self.session = ClientSession(timeout=timeout, auto_decompress=False, connector=TCPConnector(limit=200),
                                      headers=headers)
+        if self.config.last_good_mb > 0:
+            try:
+                loaded = await asyncio.get_running_loop().run_in_executor(None, self._load_good)
+                if loaded:
+                    log.info("%d last good lists loaded from disk", loaded)
+            except Exception:
+                log.exception("could not load the last good lists from disk; starting without them")
+            self._good_saver = asyncio.create_task(self._save_good_loop())
 
     async def stop(self, app):
+        if self._good_saver:
+            self._good_saver.cancel()
+            if self._good_dirty:
+                try:
+                    self._save_good_index()
+                except Exception:
+                    log.exception("could not save the last good lists")
         if self.session:
             await self.session.close()
         self.store.close()
@@ -131,6 +156,12 @@ class Middleware:
         Returns a ClientResponse the caller must release, or the web.Response from `on_busy`.
         """
         limit = self.config.busy_wait_seconds if wait else 0
+        sw = queued.swap.get()
+        if sw is not None:
+            # A login IPTV Boss has queued: asked under its stand-in (see queued.py)
+            url = queued.to_standin(url, sw)
+            if "data" in kw:
+                kw["data"] = queued.form_to_standin(kw["data"], sw)
         started = time.monotonic()
         attempt = 0
         while True:
@@ -284,7 +315,7 @@ class Middleware:
             request["mw_body"] = urlencode(form).encode("utf-8")
         return expanded
 
-    async def proxy(self, request, forbidden=None, on_busy=None, seen=None):
+    async def proxy(self, request, forbidden=None, on_busy=None, seen=None, on_slow=None):
         """Pass a request to IPTV Boss and stream the answer back unchanged.
 
         `forbidden` is an optional coroutine called instead when IPTV Boss refuses the request,
@@ -300,8 +331,19 @@ class Middleware:
         if "mw_body" not in request and request.content_length is not None:
             headers["Content-Length"] = str(request.content_length)  # keep the size; IPTVBoss rejects uploads without it
         try:
-            up = await self.open_upstream(request.method, self.upstream(request), self.player_request(request),
-                                          on_busy=on_busy, data=data, headers=headers, allow_redirects=False)
+            opening = self.open_upstream(request.method, self.upstream(request), self.player_request(request),
+                                         on_busy=on_busy, data=data, headers=headers, allow_redirects=False)
+            alt = on_slow() if on_slow is not None else None
+            if alt is not None:
+                # A remembered answer exists: IPTV Boss gets SLOW_ANSWER_SECONDS, then the player gets that.
+                try:
+                    up = await asyncio.wait_for(opening, SLOW_ANSWER_SECONDS)
+                except asyncio.TimeoutError:
+                    log.info("IPTV Boss slow (over %d s); %s served from memory", SLOW_ANSWER_SECONDS,
+                             request.rel_url.path.split("/")[1])
+                    return alt
+            else:
+                up = await opening
             if isinstance(up, web.Response):
                 return up
             try:
@@ -311,9 +353,22 @@ class Middleware:
                     built = await forbidden()
                     if built is not None:
                         return built
+                sw = queued.swap.get()
+                if sw is not None and _textual(up.headers):
+                    # A queued login's answer carries the stand-in's login: read it whole and put it back
+                    body = await up.read()
+                    if up.headers.get("Content-Encoding", "").lower() == "gzip":
+                        body = zlib.decompress(body, wbits=31)
+                    out = web.Response(status=up.status, body=queued.from_standin(body, sw))
+                    for k, v in up.headers.items():
+                        if k.lower() not in HOP_BY_HOP and k.lower() not in ("content-length", "content-encoding"):
+                            out.headers.add(k, v)
+                    return out
                 resp = web.StreamResponse(status=up.status, reason=up.reason)
                 for k, v in up.headers.items():
                     if k.lower() not in HOP_BY_HOP:
+                        if sw is not None and k.lower() == "location":
+                            v = queued.from_standin(v.encode("utf-8"), sw).decode("utf-8")
                         resp.headers.add(k, v)
                 await resp.prepare(request)
                 async for chunk in up.content.iter_chunked(1 << 16):
@@ -359,6 +414,9 @@ class Middleware:
             body = await up.read()
             if up.headers.get("Content-Encoding", "").lower() == "gzip":
                 body = zlib.decompress(body, wbits=31)
+            sw = queued.swap.get()
+            if sw is not None:
+                body = queued.from_standin(body, sw)
             return up.status, up.headers, body
         finally:
             up.release()
@@ -375,9 +433,31 @@ class Middleware:
         key = None
         if remember and wait and self.config.last_good_mb > 0:
             key = (request.method, self.path_qs(request), request.get("mw_body") or b"")
-        res = await self.fetch(request.method, self.path_qs(request), self.forward_headers(request, True),
-                               request.get("mw_body"), wait=wait,
-                               on_busy=(lambda: self._remembered(key)) if key else None)
+        call = self.fetch(request.method, self.path_qs(request), self.forward_headers(request, True),
+                          request.get("mw_body"), wait=wait,
+                          on_busy=(lambda: self._remembered(key)) if key else None)
+        saved = self._remembered(key) if key else None
+        if saved is not None and key in self._good_refreshing:
+            # Already being asked for this list and slow about it: the saved answer now.
+            call.close()
+            res = saved
+        elif saved is not None:
+            # IPTV Boss can also be slow rather than busy (its database jammed during a sync).
+            # A player that already has a good answer gets it after SLOW_ANSWER_SECONDS; IPTV
+            # Boss's own answer is still read and becomes the saved one for next time.
+            task = asyncio.ensure_future(call)
+            try:
+                res = await asyncio.wait_for(asyncio.shield(task), SLOW_ANSWER_SECONDS)
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                if now - self._slow_logged > 60:
+                    log.info("IPTV Boss slow (over %d s); players get their last good list meanwhile", SLOW_ANSWER_SECONDS)
+                self._slow_logged = now
+                self._good_refreshing.add(key)
+                task.add_done_callback(lambda t: self._late_answer(key, t))
+                res = saved
+        else:
+            res = await call
         if isinstance(res, _Remembered):
             now = time.monotonic()
             if now - self._stale_served > 60:
@@ -390,6 +470,18 @@ class Middleware:
         if key and status == 200 and body:
             asyncio.create_task(self._remember(key, headers.get("Content-Type", "application/json"), body))
         return status, headers, body
+
+    def _late_answer(self, key, task):
+        """IPTV Boss answered a list after the player was already served the saved one: keep it for next time."""
+        self._good_refreshing.discard(key)
+        if task.cancelled() or task.exception() is not None:
+            return
+        res = task.result()
+        if isinstance(res, _Remembered):
+            return
+        status, headers, body = res
+        if status == 200 and body:
+            asyncio.create_task(self._remember(key, headers.get("Content-Type", "application/json"), body))
 
     def _remembered(self, key):
         """The last good answer to this request, or None (called by open_upstream when IPTV Boss is busy)."""
@@ -406,10 +498,13 @@ class Middleware:
         try:
             loop = asyncio.get_running_loop()
             found = (len(body), await loop.run_in_executor(None, zlib.crc32, body))
+            if self._good.get(key) != found:
+                self._good_dirty = True
             self._good[key] = found
             self._good.move_to_end(key)
             while len(self._good) > GOOD_KEYS_MAX:
                 self._good.popitem(last=False)
+                self._good_dirty = True
             if found in self._good_bodies:
                 self._good_bodies.move_to_end(found)
                 return
@@ -422,12 +517,101 @@ class Middleware:
                 self._good_pending.discard(found)
             self._good_bodies[found] = (content_type, zipped)
             self._good_bytes += len(zipped)
+            await loop.run_in_executor(None, self._write_good_body, found, content_type, zipped)
             budget = self.config.last_good_mb * 1024 * 1024
             while self._good_bytes > budget and len(self._good_bodies) > 1:
-                _, (_, old) = self._good_bodies.popitem(last=False)
+                gone, (_, old) = self._good_bodies.popitem(last=False)
                 self._good_bytes -= len(old)
+                self._drop_good_body(gone)
         except Exception:
             log.exception("could not keep a list for busy spells")
+
+    # The last good lists are also kept on disk (one file per distinct answer, plus an index of which
+    # request had which answer), so a restart or a swap to a new version starts with them.
+
+    def _good_path(self, found):
+        return os.path.join(self._good_dir, "%d-%d.gz" % found)
+
+    def _write_good_body(self, found, content_type, zipped):
+        try:
+            os.makedirs(self._good_dir, mode=0o700, exist_ok=True)
+            path = self._good_path(found)
+            tmp = path + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(content_type.encode("utf-8") + b"\n" + zipped)
+            os.replace(tmp, path)
+        except OSError:
+            log.exception("could not save a last good list to disk")
+
+    def _drop_good_body(self, found):
+        try:
+            os.remove(self._good_path(found))
+        except OSError:
+            pass
+
+    def _save_good_index(self):
+        rows = [[k[0], k[1], base64.b64encode(k[2] or b"").decode("ascii"), f[0], f[1]]
+                for k, f in self._good.items() if f in self._good_bodies]
+        os.makedirs(self._good_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(self._good_dir, "index.json")
+        tmp = path + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(rows, f)
+        os.replace(tmp, path)
+        self._good_dirty = False
+
+    async def _save_good_loop(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(GOOD_SAVE_SECONDS)
+            if self._good_dirty:
+                try:
+                    await loop.run_in_executor(None, self._save_good_index)
+                except Exception:
+                    log.exception("could not save the last good lists")
+
+    def _load_good(self):
+        """Read the lists kept on disk (newest last) within MW_LAST_GOOD_MB. Returns how many requests have one."""
+        try:
+            with open(os.path.join(self._good_dir, "index.json")) as f:
+                rows = json.load(f)
+        except (OSError, ValueError):
+            return 0
+        budget = self.config.last_good_mb * 1024 * 1024
+        wanted = []
+        for row in rows:
+            try:
+                key = (row[0], row[1], base64.b64decode(row[2]) or b"")
+                found = (int(row[3]), int(row[4]))
+            except (IndexError, TypeError, ValueError):
+                continue
+            wanted.append((key, found))
+        # Newest answers first, so the budget keeps the most recent ones.
+        for key, found in reversed(wanted):
+            if found not in self._good_bodies:
+                try:
+                    with open(self._good_path(found), "rb") as f:
+                        content_type, _, zipped = f.read().partition(b"\n")
+                except OSError:
+                    continue
+                if self._good_bytes + len(zipped) > budget:
+                    continue
+                self._good_bodies[found] = (content_type.decode("utf-8", "replace"), zipped)
+                self._good_bodies.move_to_end(found, last=False)
+                self._good_bytes += len(zipped)
+            self._good[key] = found
+            self._good.move_to_end(key, last=False)
+            if len(self._good) >= GOOD_KEYS_MAX:
+                break
+        # Files no longer referenced are removed.
+        keep = {os.path.basename(self._good_path(f)) for f in self._good_bodies}
+        try:
+            for name in os.listdir(self._good_dir):
+                if name.endswith(".gz") and name not in keep:
+                    os.remove(os.path.join(self._good_dir, name))
+        except OSError:
+            pass
+        return len(self._good)
 
     async def ensure_map(self, ctype, username, password, layout=None):
         """Make sure the stream map for a customer's layout is loaded and recent. Returns the layout."""
@@ -523,6 +707,14 @@ class Middleware:
                 answer = None
             if answer is not None:
                 return answer
+        if not action and username:
+            # The login answer is kept like a list, so a busy or slow IPTV Boss does not stop an app opening.
+            try:
+                status, headers, body = await self.fetch_like(request, remember=True)
+            except (asyncio.TimeoutError, OSError) as e:
+                log.warning("IPTV Boss did not answer a login: %s", e)
+                return web.Response(status=502, text="Upstream unavailable")
+            return raw_response(status, headers, body)
         watched = action in CATEGORY_ACTIONS or action in LIST_ACTIONS
         plain = self.proxy_ids if action in ID_ACTIONS else self.proxy
         if not username or (not watched and not self.filters(username)):
@@ -938,7 +1130,11 @@ class Middleware:
                 while len(self._redirects) > self.config.redirect_cache:
                     self._redirects.popitem(last=False)
 
-        return await self.proxy(request, on_busy=on_busy, seen=seen)
+        def on_slow():
+            location = self._redirects.get(key)
+            return web.Response(status=302, headers={"Location": location}) if location else None
+
+        return await self.proxy(request, on_busy=on_busy, seen=seen, on_slow=on_slow)
 
     # ---- panel API ----------------------------------------------------------
 
@@ -953,6 +1149,100 @@ class Middleware:
                 return json_response({"error": "unauthorized",
                                       "message": "A valid X-Middleware-Key header is required."}, 401)
         return await handler(request)
+
+    @web.middleware
+    async def queued_logins(self, request, handler):
+        """Play a login IPTV Boss has queued (a server sync is running) through its stand-in."""
+        if not self.queued.entries or not self.player_request(request):
+            return await handler(request)
+        username = request.match_info.get("username") or request.query.get("username", "")
+        password = request.match_info.get("password") or request.query.get("password", "")
+        if not username or username not in self.queued.entries:
+            return await handler(request)
+        standin = self.queued.lookup(username, password)
+        if standin is None:
+            return await handler(request)
+        if self.queued.due_for_check(username):
+            self.queued.checked(username)
+            if await self._boss_knows(username, password):
+                self.queued.made(username)
+                return await handler(request)
+        token = queued.swap.set((username, password, standin[0], standin[1]))
+        try:
+            return await handler(request)
+        finally:
+            queued.swap.reset(token)
+
+    async def _boss_knows(self, username, password):
+        """Has IPTV Boss made this login yet? A quick question; no answer counts as no."""
+        qs = "/player_api.php?" + urlencode({"username": username, "password": password})
+        try:
+            status, headers, body = await asyncio.wait_for(self.fetch("GET", qs), 5)
+            if status != 200:
+                return False
+            info = json.loads(body).get("user_info") or {}
+            return str(info.get("auth")) == "1"
+        except (asyncio.TimeoutError, OSError, ValueError, AttributeError):
+            return False
+
+    async def api_users(self, request):
+        """IPTV Boss's user API, passed through. A new user it queues is remembered (see queued.py)."""
+        body = await request.read()
+        headers = self.forward_headers(request, True)
+        try:
+            status, up_headers, answer = await self.fetch(request.method, self.path_qs(request), headers, body)
+        except (asyncio.TimeoutError, OSError) as e:
+            log.warning("IPTV Boss did not answer %s: %s", request.rel_url.path, e)
+            return web.Response(status=502, text="Upstream unavailable")
+        try:
+            if queued.is_queued_answer(status, answer):
+                name = self.queued.add(body)
+                if name:
+                    auth = {k: v for k, v in request.headers.items() if k.lower().startswith("x-iptvboss-api-key")
+                            or k.lower() == "authorization"}
+                    base = request.rel_url.path.rsplit("/users", 1)[0]
+                    asyncio.create_task(self._choose_standins(name, base, auth))
+            elif status in (200, 201):
+                name = str((json.loads(body) or {}).get("userName") or "")
+                if name in self.queued.entries:
+                    self.queued.made(name)
+        except Exception:
+            log.exception("could not note a new user for its stand-in")
+        return passthrough_response(status, up_headers, answer)
+
+    async def _choose_standins(self, name, base, auth):
+        """Pick, for each layout the queued login is on, an enabled user of that layout to play it through."""
+        need = set(self.queued.layouts_needed(name))
+        for attempt in range(6):
+            found = {}
+            try:
+                page, pages = 1, 1
+                while page <= pages and page < 200 and need - set(found):
+                    status, headers, body = await self.fetch(
+                        "GET", "%s/users?page=%d&size=100" % (base, page), dict(auth, Accept="application/json"))
+                    if status != 200:
+                        raise OSError("IPTV Boss answered %s" % status)
+                    data = json.loads(body)
+                    pages = int(data.get("totalPages") or 1)
+                    for user in data.get("items") or []:
+                        uname = str(user.get("userName") or "")
+                        if not user.get("enabled") or not uname or uname in self.queued.entries:
+                            continue
+                        for layout, pw in layout_passwords_of(user).items():
+                            if layout in need and layout not in found:
+                                # A user without category picks, so the queued login sees its own picks only
+                                if not self.filters(uname):
+                                    found[layout] = [uname, pw]
+                    page += 1
+            except Exception as e:
+                log.warning("choosing a stand-in for %s failed (%s); trying again", name, e)
+            if found:
+                self.queued.set_standins(name, found)
+            if need <= set(found):
+                log.info("stand-in ready for the queued login %s", name)
+                return
+            await asyncio.sleep(20)
+        log.warning("no stand-in found for the queued login %s; it waits for IPTV Boss", name)
 
     async def api_health(self, request):
         boss = "unreachable"
@@ -1166,6 +1456,15 @@ class _Remembered:
         self.zipped = zipped
 
 
+def _textual(headers):
+    """An answer worth rewriting for a queued login: a playlist, a guide or JSON, never a stream."""
+    ctype = headers.get("Content-Type", "").lower()
+    return any(t in ctype for t in ("json", "mpegurl", "xml", "text/"))
+
+
+layout_passwords_of = queued.layout_passwords
+
+
 def _whole_guide(xml_path):
     """A guide is only worth installing when it is a complete XMLTV file: non-empty and closed with </tv>."""
     try:
@@ -1189,7 +1488,7 @@ async def _json_body(request):
 
 def create_app(config):
     mw = Middleware(config)
-    app = web.Application(middlewares=[mw.api_auth], client_max_size=16 * 1024 * 1024)
+    app = web.Application(middlewares=[mw.api_auth, mw.queued_logins], client_max_size=16 * 1024 * 1024)
     app["middleware"] = mw
     app.on_startup.append(mw.start)
     app.on_cleanup.append(mw.stop)
@@ -1206,5 +1505,6 @@ def create_app(config):
     r.add_route("*", "/get.php", mw.get_php)
     r.add_route("*", "/xmltv.php", mw.xmltv)
     r.add_route("*", r"/{kind:live|movie|series}/{username}/{password}/{tail:.+}", mw.stream)
+    r.add_post(r"/{prefix:(?:[A-Za-z0-9_.-]+/)*}users", mw.api_users)
     r.add_route("*", "/{tail:.*}", mw.passthrough)
     return app

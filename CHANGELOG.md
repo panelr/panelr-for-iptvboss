@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.6
+
+### Fixed
+- **A customer who bought during an IPTV Boss server sync could not watch until the sync ended.** While IPTV
+  Boss runs its own built-in server sync (after every desktop close and on its schedule, 20 to 30 minutes each) it
+  queues a new user instead of making it. The middleware now notices a queued user as the panel
+  creates it and lets that login play at once through an existing user on the same layout, with the
+  customer's own login shown everywhere and the customer's own category picks applied. As soon as
+  IPTV Boss has made the user, the middleware steps aside. Panelr hands out the login at checkout
+  from the release that includes this change.
+- **Players could not load anything while a sync jammed IPTV Boss's database.** During some syncs
+  IPTV Boss is not busy but slow: every answer takes 30 seconds or fails, for minutes at a time.
+  The middleware only stepped in when IPTV Boss said it was busy. It now also steps in when IPTV Boss
+  is slow: a player that has opened a list, logged in or started a channel before gets that last good
+  answer after 6 seconds, and IPTV Boss's own answer, when it comes, is kept for next time. Anything
+  never answered before still waits as before.
+- **The last good answers were lost on every restart.** They are now also kept on disk (in
+  `last-good/` inside the data folder), so a restart or an update starts with them.
+
 ## 1.4.5
 
 ### Fixed
