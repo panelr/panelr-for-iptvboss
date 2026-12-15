@@ -208,7 +208,7 @@ async def test_list_cache_stays_inside_its_budget(aiohttp_server, aiohttp_client
     try:
         for shift in range(0, 12):                            # a dozen distinct answers of ~350 KB each
             boss.layout_shift = shift * 10000
-            await client.get(f"/player_api.php?{Q}&action=get_live_streams")
+            await (await client.get(f"/player_api.php?{Q}&action=get_live_streams")).read()
         one = sum(len(x) for x in next(iter(mw._lists.values())))
         assert len(mw._lists) == 1 and mw._lists_bytes == one   # each answer is bigger than the whole budget: one stays
         assert len(mw._recorded) <= 512

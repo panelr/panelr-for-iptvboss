@@ -29,6 +29,9 @@ class Config:
     epg_from_guide: bool      # answer get_short_epg / get_simple_data_table from the current guide
     epg_recheck_seconds: int  # how often the guide behind those answers is checked for a newer one
     last_good_mb: int = 128   # memory for the last good lists, served while IPTV Boss is busy; 0 = off
+    list_pace_seconds: float = 1.0      # per account, one whole list this often after the first few; 0 = off
+    detail_at_once: int = 4             # movie and show detail lookups at once across the server; 0 = off
+    importer_pace_seconds: float = 5.0  # media-server importers share one lane, one request this often; 0 = off
 
     @classmethod
     def from_env(cls, env=None):
@@ -60,6 +63,11 @@ class Config:
         epg_recheck = _int(env, "MW_EPG_RECHECK_SECONDS", 300)
         if epg_recheck < 0:
             raise SystemExit("MW_EPG_RECHECK_SECONDS must be a number of seconds")
+        list_pace = _float(env, "MW_LIST_PACE_SECONDS", 1.0)
+        importer_pace = _float(env, "MW_IMPORTER_PACE_SECONDS", 5.0)
+        detail_at_once = _int(env, "MW_DETAIL_AT_ONCE", 4)
+        if list_pace < 0 or importer_pace < 0 or detail_at_once < 0:
+            raise SystemExit("MW_LIST_PACE_SECONDS, MW_IMPORTER_PACE_SECONDS and MW_DETAIL_AT_ONCE must be 0 (off) or more")
         if cache_mb < 0:
             raise SystemExit("MW_LIST_CACHE_MB must be 0 (off) or a number of megabytes")
         return cls(
@@ -80,6 +88,9 @@ class Config:
             last_good_mb=last_good,
             epg_from_guide=_bool_env(env, "MW_EPG_FROM_GUIDE", True),
             epg_recheck_seconds=epg_recheck,
+            list_pace_seconds=list_pace,
+            detail_at_once=detail_at_once,
+            importer_pace_seconds=importer_pace,
         )
 
 
@@ -98,3 +109,13 @@ def _int(env, name, default):
         return int(str(raw).strip())
     except ValueError:
         raise SystemExit(f"{name} must be a whole number")
+
+
+def _float(env, name, default):
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        raise SystemExit(f"{name} must be a number")

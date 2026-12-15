@@ -157,6 +157,9 @@ IPTV Boss's data.
 | `MW_LAST_GOOD_MB` | `128` | Memory (MB) for the last good channel, movie and series lists, served at once while IPTV Boss is busy; `0` turns it off |
 | `MW_EPG_FROM_GUIDE` | `true` | Answer apps' per-channel guide requests (`get_short_epg`, `get_simple_data_table`) from the current guide instead of IPTV Boss's programmes database, which only updates while Universal EPG is on |
 | `MW_EPG_RECHECK_SECONDS` | `300` | How often the guide behind those answers is checked for a newer one (in the background; apps never wait). A server can also call `POST /middleware/v1/guides/refresh` right after each sync |
+| `MW_LIST_PACE_SECONDS` | `1` | Whole channel, movie and series lists per account: the first 6 at once, then one this often. Extra requests wait their turn; none are refused. `0` turns it off |
+| `MW_DETAIL_AT_ONCE` | `4` | Movie and show detail lookups running at once across the server (each account asks one at a time); `0` turns it off |
+| `MW_IMPORTER_PACE_SECONDS` | `5` | Media-server importers (Emby, Jellyfin, Plex tools and similar) share one lane for lists and details: one request this often; `0` turns it off |
 | `MW_FORWARDED_PROTO` | empty | `X-Forwarded-Proto` sent to IPTV Boss when the player's proxy doesn't send one. Set `https` if IPTV Boss runs with `BEHIND_HTTPS_PROXY=true`, otherwise it answers the middleware's own calls with 426 |
 
 ## Panel API

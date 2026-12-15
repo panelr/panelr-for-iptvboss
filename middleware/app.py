@@ -18,6 +18,8 @@ import zlib
 from collections import OrderedDict
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
+from yarl import URL
+
 from aiohttp import ClientConnectorError, ClientSession, ClientTimeout, TCPConnector, web
 
 from . import __version__, idmap, playlist
@@ -26,7 +28,8 @@ from .filters import empty_epg, filter_categories, filter_m3u, filter_panel_api,
 from .guide import GuideStore, file_version, gzip_stream
 from .store import TYPES, Store
 from .streams import StreamIndex, layout_of
-from . import queued
+from . import queued, tidy
+from .pace import DETAIL_ACTIONS, Pacer
 from .queued import QueuedLogins
 
 log = logging.getLogger("middleware")
@@ -86,6 +89,7 @@ class Middleware:
         self.renumber = Renumber(os.path.join(config.data_dir, "middleware.db"))
         self.guides = GuideStore(config.data_dir)
         self.queued = QueuedLogins(config.data_dir)  # logins IPTV Boss accepted during a sync but has not made yet
+        self.pace = Pacer(config)                 # list and detail pacing per account (see pace.py)
         self.session = None
         self._guide_locks = {}
         self._guide_refresh = {}                  # layout -> background task bringing its guide up to date
@@ -288,8 +292,8 @@ class Middleware:
     async def params(request):
         """Query parameters merged with a form body. The raw body is kept for forwarding."""
         merged = dict(request.query)
-        if request.method == "POST" and request.can_read_body:
-            body = await request.read()
+        if "mw_body" in request or (request.method == "POST" and request.can_read_body):
+            body = request["mw_body"] if "mw_body" in request else await request.read()
             request["mw_body"] = body
             if "form" in request.headers.get("Content-Type", ""):
                 for key, values in parse_qs(body.decode("utf-8", "replace")).items():
@@ -699,6 +703,13 @@ class Middleware:
     async def player_api(self, request):
         p = self.expand_ids(request, await self.params(request))
         username, action = p.get("username", ""), p.get("action", "")
+        await self.pace.turn(request, username, action)
+        if action in DETAIL_ACTIONS:
+            async with self.pace.detail(username):
+                return await self._answer_player_api(request, p, username, action)
+        return await self._answer_player_api(request, p, username, action)
+
+    async def _answer_player_api(self, request, p, username, action):
         if action in EPG_ACTIONS and username and self.config.epg_from_guide:
             try:
                 answer = await self.guide_epg(p, action)
@@ -1143,6 +1154,39 @@ class Middleware:
         return bool(given) and hmac.compare_digest(given, self.config.api_key)
 
     @web.middleware
+    async def tidy(self, request, handler):
+        """Put right a doubled slash or a space around a login before anything reads the request (tidy.py)."""
+        raw_path, raw_query = request.rel_url.raw_path, request.rel_url.raw_query_string
+        path = tidy.tidy_path(raw_path)
+        player = path.startswith(PLAYER_PATHS)
+        query = tidy.tidy_query(raw_query) if player else raw_query
+        moved = path != raw_path or query != raw_query
+        if moved:
+            fixed = request.clone(rel_url=URL(path + ("?" + query if query else ""), encoded=True))
+            match = await request.app.router.resolve(fixed)
+            match.add_app(request.app)
+            match.freeze()
+            fixed._match_info = match
+            request = fixed
+        trimmed = False
+        if player and request.method == "POST" and "form" in request.headers.get("Content-Type", "") \
+                and request.can_read_body:
+            raw = await request.read()
+            request["mw_body"] = tidy.tidy_form(raw)
+            trimmed = request["mw_body"] is not raw
+        if not moved and not trimmed:
+            return await handler(request)
+        log.info("tidied a request for %s: %s", path.split("/")[1] or "/",
+                 "doubled slash" if "//" in raw_path else "spaces around a login")
+        return await (self.after_tidy(request) if moved else handler(request))
+
+    async def after_tidy(self, request):
+        """The rest of the request's journey, as aiohttp would have run it for the tidied address."""
+        async def queued_then_handler(req):
+            return await self.queued_logins(req, req.match_info.handler)
+        return await self.api_auth(request, queued_then_handler)
+
+    @web.middleware
     async def api_auth(self, request, handler):
         if request.path.startswith("/middleware/v1/") and request.path != "/middleware/v1/health":
             if not self.authorized(request):
@@ -1488,7 +1532,7 @@ async def _json_body(request):
 
 def create_app(config):
     mw = Middleware(config)
-    app = web.Application(middlewares=[mw.api_auth, mw.queued_logins], client_max_size=16 * 1024 * 1024)
+    app = web.Application(middlewares=[mw.tidy, mw.api_auth, mw.queued_logins], client_max_size=16 * 1024 * 1024)
     app["middleware"] = mw
     app.on_startup.append(mw.start)
     app.on_cleanup.append(mw.stop)

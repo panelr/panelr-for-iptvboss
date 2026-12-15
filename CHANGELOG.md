@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.7
+
+### Fixed
+- **A space before or after a login no longer stops a customer from watching.** Phone keyboards often
+  add a space after the username, and the app then says it cannot load channels. The middleware now
+  trims spaces from the username and password at sign-in, in lists and in channel and movie links.
+- **A server address typed with a trailing slash now works.** Some apps (APTV) then ask for
+  `//player_api.php`, which IPTV Boss does not know. The middleware now merges the doubled slash.
+
+### Added
+- **Pacing, so one account can never jam IPTV Boss.** A home media server importing the whole library
+  could fire hundreds of requests at once and slow the server for everyone. Nobody is refused: extra
+  requests wait their turn.
+  - Whole channel, movie and series lists: each account gets 6 at once, then one a second
+    (`MW_LIST_PACE_SECONDS`).
+  - Movie and show details: each account asks one at a time, and no more than 4 run at once across the
+    server (`MW_DETAIL_AT_ONCE`).
+  - Media-server importers (Emby, Jellyfin, Plex tools and similar) share one slow lane for lists and
+    details, one request every 5 seconds (`MW_IMPORTER_PACE_SECONDS`). Player apps never enter it.
+
 ## 1.4.6
 
 ### Fixed
